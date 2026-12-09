@@ -5,12 +5,12 @@
 
 use core::ffi::{c_char, c_void, CStr};
 use core::{mem, ptr};
-
+use http::Uri;
 use nginx_sys::{
-    ngx_command_t, ngx_conf_parse, ngx_conf_t, ngx_decode_base64url, ngx_http_core_srv_conf_t,
-    ngx_str_t, ngx_uint_t, NGX_CONF_1MORE, NGX_CONF_BLOCK, NGX_CONF_FLAG, NGX_CONF_NOARGS,
-    NGX_CONF_TAKE1, NGX_CONF_TAKE2, NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET,
-    NGX_HTTP_SRV_CONF, NGX_HTTP_SRV_CONF_OFFSET, NGX_LOG_EMERG,
+    ngx_command_t, ngx_conf_parse, ngx_conf_t, ngx_http_core_srv_conf_t, ngx_str_t, ngx_uint_t,
+    NGX_CONF_1MORE, NGX_CONF_BLOCK, NGX_CONF_FLAG, NGX_CONF_NOARGS, NGX_CONF_TAKE1, NGX_CONF_TAKE2,
+    NGX_HTTP_MAIN_CONF, NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_SRV_CONF, NGX_HTTP_SRV_CONF_OFFSET,
+    NGX_LOG_EMERG,
 };
 use ngx::collections::Vec;
 use ngx::core::{Pool, Status, NGX_CONF_ERROR, NGX_CONF_OK};
@@ -496,24 +496,20 @@ extern "C" fn cmd_issuer_set_external_account_key(
     let mut encoded = if let Some(arg) = args[2].strip_prefix(b"data:") {
         arg
     } else {
-        match crate::util::read_to_ngx_str(cf, &args[2]) {
+        match crate::util::read_to_temp_str(cf, &args[2], Some(128)) {
             Ok(x) => x,
             Err(e) => return cf.error(args[0], &e),
         }
     };
 
     crate::util::ngx_str_trim(&mut encoded);
+    let encoded = crate::util::ZeroizingStrT(encoded);
 
-    let len = encoded.len.div_ceil(4) * 3;
-    let mut key = ngx_str_t { data: pool.alloc_unaligned(len).cast(), len };
-
-    if key.data.is_null() {
-        return NGX_CONF_ERROR;
-    }
-
-    if !Status(unsafe { ngx_decode_base64url(&mut key, &mut encoded) }).is_ok() {
-        return c"invalid base64url encoded value".as_ptr().cast_mut();
-    }
+    let key = match crate::util::decode_base64url(&encoded.0, &pool) {
+        Ok(x) => crate::util::ZeroizingStrT(x),
+        Err(Status::NGX_DECLINED) => return c"invalid base64url encoded value".as_ptr().cast_mut(),
+        _ => return NGX_CONF_ERROR,
+    };
 
     issuer.eab_key = Some(issuer::ExternalAccountKey { kid, key });
 
@@ -597,9 +593,13 @@ extern "C" fn cmd_issuer_set_uri(
         return c"contains invalid UTF-8 sequence".as_ptr().cast_mut();
     };
 
-    let Ok(val) = val.parse() else {
+    let Ok(val) = val.parse::<Uri>() else {
         return NGX_CONF_ERROR;
     };
+
+    if val.scheme() != Some(&http::uri::Scheme::HTTPS) {
+        return c"HTTPS required".as_ptr().cast_mut();
+    }
 
     issuer.uri.clone_from(&val);
 
